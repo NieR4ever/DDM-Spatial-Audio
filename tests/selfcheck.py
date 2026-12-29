@@ -4,7 +4,8 @@ from concurrent.futures import Future
 def run():
     report={}
     try:
-        from PySide6.QtWidgets import QApplication,QWidget
+        from PySide6.QtWidgets import QApplication,QWidget,QPushButton
+        from PySide6.QtCore import QObject,Signal
         from ddm import plugins as api
         # native playback separately tested via ctypes
         # libmpv tested in independent process
@@ -24,6 +25,7 @@ def run():
         class Tile(QWidget):
             def __init__(self,parent,rid):
                 super().__init__(parent);self.room={'room_id':str(rid)}
+                self.replay_button=QPushButton(self);self.replay_button.setCheckable(True)
         class FakeCore:
             def __init__(self):self.af=[{'label':'ddm_meter','name':'lavfi'}];self.commands=[]
             def command_async(self,cmd,operation,value):
@@ -53,6 +55,37 @@ def run():
         ctx=Context();owner=mod.SpatialPlugin();owner.on_load(ctx);owner.timer.stop();app.processEvents()
         for i in range(5):owner._tick(True)
         assert owner.active_count==8 and len(owner.links)==8
+        # All transitions must work with the safety timer stopped.
+        class Review(QObject):
+            historyChanged=Signal()
+        def pump():
+            for _ in range(6):app.processEvents()
+        slot=ctx.window.wall.tiles[2]
+        before=ctx.window.players[slot]
+        slot.room={'room_id':'900'}
+        fresh=ctx.window.players[slot]=Player()
+        owner.on_event('stream.resolved',{})
+        pump()
+        assert c.has_label(fresh.player.af) and not c.has_label(before.player.af)
+        review=slot._replay_view=Review()
+        review.tile=slot;review._room_id='900';review.player=Player()
+        slot.replay_button.setChecked(True)
+        pump()
+        assert c.has_label(review.player.player.af)
+        assert owner.active_count==8
+        assert fresh.player.af[-1]['value']==review.player.player.af[-1]['value']
+        count=len(review.player.player.commands)
+        for _ in range(8):review.historyChanged.emit()
+        pump()
+        assert len(review.player.player.commands)==count
+        ctx.window.wall.fullscreen_tile=slot
+        slot.setProperty('fullscreen',True);pump()
+        assert 'FL 6 0|FR -6 0' in review.player.player.af[-1]['value']
+        ctx.window.wall.fullscreen_tile=None
+        slot.setProperty('fullscreen',False);pump()
+        slot._replay_view=None;slot.replay_button.setChecked(False);pump()
+        assert not c.has_label(review.player.player.af) and c.has_label(fresh.player.af)
+        assert review.player not in owner.links and len(owner.links)==8
         tile=ctx.window.wall.tiles[0];p=ctx.window.players[tile];native_filter=p.player.af[-1]['value']
         assert 'FL 51 30' in native_filter or 'speakers=FL' in native_filter
         assert p.muted and p.volume==37 and p.player.af[0]['label']=='ddm_meter'
@@ -122,6 +155,7 @@ def run():
         for i in range(5):owner._tick(True)
         owner.set_enabled(False);owner._tick(True);assert all(not c.has_label(x.player.af) and x.player.af[0]['label']=='ddm_meter' for x in ctx.window.players.values())
         owner.on_unload();ctx.window.hide()
+        assert not owner.watched and not hasattr(ctx.window,'_ddm_spatial_v1')
         report={"result":"PASS","fullscreen_center_and_restore":"PASS","actual_CE_loader":"PASS","nine_tile_coordinates":"PASS","swap_and_native_reset":"PASS","manual_channel_and_hidden":"PASS","off_switch_and_strength":"PASS","preserve_volume_mute_and_native_filters":"PASS","network_calls":0}
     except Exception as e:
         import traceback;report={'result':'FAIL','error':str(e),'trace':traceback.format_exc()}
