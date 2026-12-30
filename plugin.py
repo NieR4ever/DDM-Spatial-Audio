@@ -47,23 +47,33 @@ class Link:
         self.verify_after=0.;self.session=None;self.normalized=False;self.setting=None
         self.retry=0;self.fallback=False;self.error=False
         self.events=events
-        self.observing=False
-        if events and callable(getattr(self.native,'observe_property',None)):
-            try:
-                self.native.observe_property('af',self.changed)
-                self.observing=True
-            except Exception:pass
+        self.closed=False
+        # The host owns libmpv and may terminate it before tile.removed is emitted.
+        # Do not register native property observers: their unobserve call can
+        # dereference a freed handle. Qt state events, command completion and
+        # the periodic filter verification already cover the required refreshes.
+    def native_alive(self):
+        player=self.player
+        if isinstance(player,QObject) and not isValid(player):return False
+        if getattr(player,'_released',False) or getattr(player,'player',None) is not self.native:return False
+        if self.native is None:return False
+        # python-mpv stores its handle on the instance; do not use dynamic
+        # property access to query an already terminated libmpv client.
+        try:handle=object.__getattribute__(self.native,'__dict__').get('handle',True)
+        except AttributeError:handle=True
+        return bool(handle)
+    def alive(self):
+        return not self.closed and self.native_alive()
     def changed(self,*args):
         events=self.events
         if events:
             try:events.filters.emit(self)
             except RuntimeError:pass
     def close(self):
+        # Pure Python teardown, safe even after the host destroyed the player.
+        self.closed=True
         self.events=None
-        if self.observing:
-            self.observing=False
-            try:self.native.unobserve_property('af',self.changed)
-            except Exception:pass
+        self.pending=None
     def busy(self):
         if self.pending is None:return False
         try:
@@ -77,10 +87,11 @@ class Link:
         else:self.applied=self.pending_value;self.error=False
         return False
     def present(self):
+        if not self.alive():return False
         try:return core.has_label(self.native.af)
         except Exception:return self.applied is not None
     def configure(self,mode,x,y,strength,sofa,gain,force):
-        if self.busy():return False
+        if not self.alive() or self.busy():return False
         setting=getattr(self.player,'volume_normalization',None)
         session=getattr(self.player,'play_session',None)
         current=None
@@ -102,12 +113,12 @@ class Link:
         want=core.filter_spec(mode,x,y,strength,sofa,gain,self.normalized)
         return self.issue(want,force,current)
     def issue(self,want,force=False,current=None):
-        if self.busy():return False
+        if not self.alive() or self.busy():return False
         now=time.monotonic()
         session=getattr(self.player,'play_session',None)
         if not force and session==self.session and self.applied==want and now<self.verify_after:return False
         self.session=session
-        self.verify_after=now+12.
+        self.verify_after=now+4.
         if current is None:current=self.present()
         if want is None and not current:self.applied=None;return False
         if want is not None and current and self.applied==want:return False
@@ -214,7 +225,7 @@ class SpatialPlugin(api.Plugin):
         self.gain_timer=QTimer(context.window);self.gain_timer.setSingleShot(True);self.gain_timer.setInterval(400)
         self.gain_timer.timeout.connect(lambda:self.set_gain(self.pending_gain))
         self.set_running();self.request()
-        context.log('画面墙空间音频 1.1.0 已加载：跟随直播格和即时回放')
+        context.log('画面墙空间音频 1.1.1 已加载：跟随直播格和即时回放')
     def request(self,*_):
         if self.dispatch is not None and not self.closed and not self.dispatch.isActive():
             self.dispatch.start(0)
@@ -354,7 +365,7 @@ class SpatialPlugin(api.Plugin):
             if view is not None:views.append(view)
             # Leave the live filter ready while DD mutes it in history mode.
             for player in (self.aux.get(t),getattr(view,'player',None),players.get(t)):
-                if player is None or getattr(player,'_released',False) or getattr(player,'silent',False):continue
+                if player is None or (isinstance(player,QObject) and not isValid(player)) or getattr(player,'_released',False) or getattr(player,'silent',False):continue
                 observed.append(player)
                 if t not in coords or player.player is None or (not self.strength and not self.gain):continue
                 if getattr(t,'audio_channel',0) or getattr(player,'audio_channel',0):
@@ -364,7 +375,7 @@ class SpatialPlugin(api.Plugin):
         self.manual_count=len(manual)
         self.watch(tiles if self.enabled else set(),observed,views)
         for player,link in list(self.links.items()):
-            if getattr(player,'_released',False) or getattr(player,'player',None) is not link.native:
+            if not link.alive():
                 link.close();self.links.pop(player,None);continue
             if player not in desired and not link.busy():
                 if link.present():link.issue(None,current=True)
@@ -374,6 +385,8 @@ class SpatialPlugin(api.Plugin):
             x,y=coords[tile]
             link=self.links.get(player)
             if link is None:link=self.links[player]=Link(player,self.events)
+            if not link.alive():
+                link.close();self.links.pop(player,None);continue
             if link.busy():continue
             mode='pan' if link.fallback or not sofa_available else self.mode
             link.configure(mode,x,y,self.strength,self.sofa,self.gain,force)
@@ -405,7 +418,7 @@ class SpatialPlugin(api.Plugin):
         if self.gain_timer:self.gain_timer.stop();self.gain_timer.deleteLater();self.gain_timer=None
         if self.context.window and not getattr(self.context.window,'_closing',False):
             for player,l in list(self.links.items()):
-                if getattr(player,'player',None) is l.native:
+                if l.native_alive():
                     try:l.native.command_async('af','remove','@'+core.LABEL)
                     except Exception:pass
         self.links.clear();self.aux.clear()

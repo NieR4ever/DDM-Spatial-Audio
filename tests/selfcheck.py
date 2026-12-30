@@ -27,8 +27,19 @@ def run():
                 super().__init__(parent);self.room={'room_id':str(rid)}
                 self.replay_button=QPushButton(self);self.replay_button.setCheckable(True)
         class FakeCore:
-            def __init__(self):self.af=[{'label':'ddm_meter','name':'lavfi'}];self.commands=[]
+            def __init__(self):self._af=[{'label':'ddm_meter','name':'lavfi'}];self.commands=[];self.handle=True
+            @property
+            def af(self):
+                assert self.handle, 'native access after destroy'
+                return self._af
+            @af.setter
+            def af(self,value):
+                assert self.handle, 'native write after destroy'
+                self._af=value
+            def observe_property(self,*_):raise SystemExit('unsafe native observer')
+            def unobserve_property(self,*_):raise SystemExit('unsafe native unobserver')
             def command_async(self,cmd,operation,value):
+                assert self.handle, 'command after destroy'
                 assert cmd=='af'
                 self.commands.append((operation,value))
                 self.af=[x for x in self.af if x['label']!=c.LABEL]
@@ -55,6 +66,27 @@ def run():
         ctx=Context();owner=mod.SpatialPlugin();owner.on_load(ctx);owner.timer.stop();app.processEvents()
         for i in range(5):owner._tick(True)
         assert owner.active_count==8 and len(owner.links)==8
+        # Host may terminate libmpv before event delivery, or replace the
+        # native player while retaining the wrapper. The old handle is poison.
+        target=ctx.window.wall.tiles[1]
+        for cycle in range(120):
+            old=ctx.window.players[target]
+            old_native=old.player
+            old_link=owner.links[old]
+            old_native.handle=False
+            if cycle%3==0:
+                old._released=True
+                ctx.window.players[target]=Player()
+            elif cycle%3==1:
+                old.player=FakeCore()
+            else:
+                ctx.window.players[target]=Player()
+            owner._tick(True);owner._tick(True)
+            assert old_link.closed
+            assert old_link.events is None
+            assert not old_link.present()
+            assert not old_link.issue('test',True)
+            assert c.has_label(ctx.window.players[target].player.af)
         # All transitions must work with the safety timer stopped.
         class Review(QObject):
             historyChanged=Signal()
@@ -156,7 +188,7 @@ def run():
         owner.set_enabled(False);owner._tick(True);assert all(not c.has_label(x.player.af) and x.player.af[0]['label']=='ddm_meter' for x in ctx.window.players.values())
         owner.on_unload();ctx.window.hide()
         assert not owner.watched and not hasattr(ctx.window,'_ddm_spatial_v1')
-        report={"result":"PASS","fullscreen_center_and_restore":"PASS","actual_CE_loader":"PASS","nine_tile_coordinates":"PASS","swap_and_native_reset":"PASS","manual_channel_and_hidden":"PASS","off_switch_and_strength":"PASS","preserve_volume_mute_and_native_filters":"PASS","network_calls":0}
+        report={"result":"PASS","fullscreen_center_and_restore":"PASS","actual_CE_loader":"PASS","nine_tile_coordinates":"PASS","swap_and_native_reset":"PASS","manual_channel_and_hidden":"PASS","off_switch_and_strength":"PASS","preserve_volume_mute_and_native_filters":"PASS","network_calls":0,"released_player_swap_cycles":120,"native_observer_removed":"PASS"}
     except Exception as e:
         import traceback;report={'result':'FAIL','error':str(e),'trace':traceback.format_exc()}
     Path(__file__).with_name('selfcheck_result.json').write_text(json.dumps(report,ensure_ascii=True,indent=2),encoding='utf-8')
