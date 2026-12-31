@@ -6,7 +6,9 @@
 
 [下载最新版](https://github.com/NieR4ever/DDM-Spatial-Audio/releases/latest) · [问题反馈](https://github.com/NieR4ever/DDM-Spatial-Audio/issues) · [更新日志](CHANGELOG.md)
 
-Windows | DD 监控室 CE 1.1.5 | MIT 开源
+Windows | DD 监控室 CE 1.1.5 起，已适配 1.1.7 | MIT 开源
+
+在 DD 1.1.7 开启无感切换后，新旧播放器在声音交接期间沿用同一格的位置。全屏时该格居中，退出后恢复原位。
 
 ## 主要功能
 

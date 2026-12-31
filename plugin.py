@@ -32,7 +32,11 @@ class Events(QObject):
         owner=self.owner
         if not owner or not owner.enabled:return False
         kind=event.type()
-        if kind in (QEvent.Move,QEvent.Resize,QEvent.Show,QEvent.Hide,QEvent.ParentChange):
+        if kind in (QEvent.ChildAdded,QEvent.ChildRemoved):
+            # A 1.1.7 switch constructs a second video surface under this tile.
+            # Defer until the new player has been assigned by SmoothSwitch.
+            if obj in owner.tiles:owner.request()
+        elif kind in (QEvent.Move,QEvent.Resize,QEvent.Show,QEvent.Hide,QEvent.ParentChange):
             owner.layout_timer.start()
         elif kind==QEvent.DynamicPropertyChange and bytes(event.propertyName()) in (
                 b'fullscreen',b'pictureInPicture',b'pictureInPictureTemporary'):
@@ -225,11 +229,11 @@ class SpatialPlugin(api.Plugin):
         self.gain_timer=QTimer(context.window);self.gain_timer.setSingleShot(True);self.gain_timer.setInterval(400)
         self.gain_timer.timeout.connect(lambda:self.set_gain(self.pending_gain))
         self.set_running();self.request()
-        context.log('画面墙空间音频 1.1.1 已加载：跟随直播格和即时回放')
+        context.log('画面墙空间音频已加载，跟随直播格、无感切换和即时回放')
     def request(self,*_):
         if self.dispatch is not None and not self.closed and not self.dispatch.isActive():
             self.dispatch.start(0)
-    def watch(self,tiles,players,views):
+    def watch(self,tiles,players,views,switch_timers=()):
         # The replay button is checked after the host has attached its new
         # view. Bind the view's own player even when live playback is muted.
         for tile in self.tiles-tiles:
@@ -239,9 +243,10 @@ class SpatialPlugin(api.Plugin):
         self.tiles=tiles
         wanted=set()
         for objects,name in ((players,'stateChanged'),(views,'historyChanged'),
+                             (switch_timers,'timeout'),
                              ([getattr(t,'replay_button',None) for t in tiles],'toggled')):
             for obj in objects:
-                if obj is None or not hasattr(obj,name):continue
+                if obj is None or not isValid(obj) or not hasattr(obj,name):continue
                 key=(id(obj),name)
                 wanted.add(key)
                 if key in self.watched:continue
@@ -356,6 +361,8 @@ class SpatialPlugin(api.Plugin):
         desired={};players=getattr(host,'players',{})
         reviews=getattr(getattr(host,'wall_replay',None),'_reviews',{})
         views=[];observed=[];manual=set()
+        switches=getattr(host,'_smooth_switches',{})
+        timers=[];incoming=set()
         for t in tiles if self.enabled else ():
             rid=str((getattr(t,'room',None) or {}).get('room_id') or '')
             if not rid:continue
@@ -363,8 +370,16 @@ class SpatialPlugin(api.Plugin):
             if view is not None and (getattr(view,'tile',None) is not t or str(getattr(view,'_room_id',rid))!=rid):
                 view=None
             if view is not None:views.append(view)
+            switch=switches.get(t)
+            pending=None
+            if (switch is not None and getattr(switch,'room',None)==rid and
+                    getattr(switch,'original',None) is players.get(t)):
+                pending=getattr(switch,'player',None)
+                if pending is not None:
+                    incoming.add(pending)
+                    timers.append(getattr(switch,'timer',None))
             # Leave the live filter ready while DD mutes it in history mode.
-            for player in (self.aux.get(t),getattr(view,'player',None),players.get(t)):
+            for player in (self.aux.get(t),getattr(view,'player',None),players.get(t),pending):
                 if player is None or (isinstance(player,QObject) and not isValid(player)) or getattr(player,'_released',False) or getattr(player,'silent',False):continue
                 observed.append(player)
                 if t not in coords or player.player is None or (not self.strength and not self.gain):continue
@@ -373,7 +388,7 @@ class SpatialPlugin(api.Plugin):
                 if getattr(player,'state','idle') not in ('playing','frozen','connecting','buffering'):continue
                 desired[player]=t
         self.manual_count=len(manual)
-        self.watch(tiles if self.enabled else set(),observed,views)
+        self.watch(tiles if self.enabled else set(),observed,views,timers)
         for player,link in list(self.links.items()):
             if not link.alive():
                 link.close();self.links.pop(player,None);continue
@@ -389,7 +404,9 @@ class SpatialPlugin(api.Plugin):
                 link.close();self.links.pop(player,None);continue
             if link.busy():continue
             mode='pan' if link.fallback or not sofa_available else self.mode
-            link.configure(mode,x,y,self.strength,self.sofa,self.gain,force)
+            # CE can reapply its normalizer just before crossfade. During
+            # preparation verify only the incoming filter on CE's own timer.
+            link.configure(mode,x,y,self.strength,self.sofa,self.gain,force or player in incoming)
         self.active_count=len({desired[p] for p,l in self.links.items() if p in desired and l.applied and not l.error})
         self.fallback_count=len({desired[p] for p,l in self.links.items() if p in desired and (l.fallback or not sofa_available)})
         if self.panel and self.panel.isVisible():self.panel.update_status()
@@ -397,7 +414,7 @@ class SpatialPlugin(api.Plugin):
         if event=='app.closing':
             self.stop_listening()
         elif self.enabled and event in ('app.started','stream.resolved','tile.added','tile.removed',
-                                        'tile.playing','tile.stopped','settings.changed'):
+                                        'tile.playing','tile.stopped','settings.changed','wall.changed'):
             self.request()
     def stop_listening(self):
         if self.closed:return

@@ -99,6 +99,25 @@ def run():
         owner.on_event('stream.resolved',{})
         pump()
         assert c.has_label(fresh.player.af) and not c.has_label(before.player.af)
+        # CE 1.1.7 prepares a second muted player before changing host.players.
+        from types import SimpleNamespace as NS
+        from PySide6.QtCore import QTimer
+        incoming=Player()
+        timer=QTimer(slot)
+        ctx.window._smooth_switches={slot:NS(original=fresh,room='900',player=incoming,timer=timer)}
+        surface=QWidget(slot)
+        pump()
+        assert c.has_label(incoming.player.af) and owner.active_count==8
+        assert incoming.player.af[-1]['value']==fresh.player.af[-1]['value']
+        incoming.player.af=[{'label':'ddm_meter'},{'label':'ddm_gain'}]
+        timer.timeout.emit();pump()
+        assert incoming.player.af[0]['label']==c.LABEL
+        ctx.window._smooth_switches.clear()
+        owner.on_event('wall.changed',{})
+        pump()
+        assert not c.has_label(incoming.player.af) and c.has_label(fresh.player.af)
+        assert (id(timer),'timeout') not in owner.watched
+        surface.deleteLater()
         review=slot._replay_view=Review()
         review.tile=slot;review._room_id='900';review.player=Player()
         slot.replay_button.setChecked(True)
